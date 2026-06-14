@@ -462,9 +462,13 @@ impl RdpServer {
     {
         let framed = TokioFramed::new(stream);
 
-        let size = self.display.lock().await.size().await;
+        let (size, monitors) = {
+            let mut display = self.display.lock().await;
+            (display.size().await, display.monitor_layout().await)
+        };
         let capabilities = capabilities::capabilities(&self.opts, size);
         let mut acceptor = Acceptor::new(self.opts.security.flag(), size, capabilities, self.creds.clone());
+        acceptor.set_monitor_layout(monitors);
 
         self.attach_channels(&mut acceptor);
 
@@ -1251,11 +1255,13 @@ impl RdpServer {
                     // specification, but apparently, we must keep the channel
                     // state as they were during reactivation. This fixes
                     // various state issues during client resize.
+                    let monitors = self.display.lock().await.monitor_layout().await;
                     acceptor = Acceptor::new_deactivation_reactivation(
                         acceptor,
                         core::mem::take(&mut self.static_channels),
                         desktop_size,
                     )?;
+                    acceptor.set_monitor_layout(monitors);
                     framed = unsplit_tokio_framed(reader, writer);
                     continue;
                 }

@@ -36,6 +36,9 @@ pub struct Acceptor {
     pub(crate) creds: Option<Credentials>,
     received_credentials: Option<Credentials>,
     client_keyboard_data: Option<ClientKeyboardData>,
+    /// Monitor layout advertised in the Server Monitor Layout PDU. Empty = single
+    /// monitor spanning the whole desktop (the original behavior).
+    monitors: Vec<gcc::Monitor>,
     reactivation: bool,
 }
 
@@ -86,8 +89,15 @@ impl Acceptor {
             creds,
             received_credentials: None,
             client_keyboard_data: None,
+            monitors: Vec::new(),
             reactivation: false,
         }
+    }
+
+    /// Set the monitor layout advertised in the Server Monitor Layout PDU. Pass an
+    /// empty vec to keep the default single-monitor behavior.
+    pub fn set_monitor_layout(&mut self, monitors: Vec<gcc::Monitor>) {
+        self.monitors = monitors;
     }
 
     pub fn new_deactivation_reactivation(
@@ -129,6 +139,7 @@ impl Acceptor {
             creds: consumed.creds,
             received_credentials: consumed.received_credentials,
             client_keyboard_data: consumed.client_keyboard_data,
+            monitors: consumed.monitors,
             reactivation: true,
         })
     }
@@ -377,7 +388,11 @@ impl Sequence for Acceptor {
                     ));
                 };
                 let connection_confirm = nego::ConnectionConfirm::Response {
-                    flags: nego::ResponseFlags::empty(),
+                    // Advertise extended client data support so multi-monitor
+                    // clients (FreeRDP /multimon) send their monitor layout and
+                    // enter spanned multi-monitor display mode instead of warning
+                    // "multi monitor support was not advertised by server".
+                    flags: nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED,
                     protocol,
                 };
 
@@ -677,15 +692,23 @@ impl Sequence for Acceptor {
             }
 
             AcceptorState::MonitorLayoutSend { channels } => {
+                // Advertise the real multi-monitor layout when one was provided, so
+                // the client can split the desktop across its physical displays.
+                // Fall back to a single monitor spanning the whole desktop.
+                let monitors = if self.monitors.is_empty() {
+                    vec![gcc::Monitor {
+                        left: 0,
+                        top: 0,
+                        right: i32::from(self.desktop_size.width),
+                        bottom: i32::from(self.desktop_size.height),
+                        flags: gcc::MonitorFlags::PRIMARY,
+                    }]
+                } else {
+                    self.monitors.clone()
+                };
                 let monitor_layout =
                     rdp::headers::ShareDataPdu::MonitorLayout(rdp::finalization_messages::MonitorLayoutPdu {
-                        monitors: vec![gcc::Monitor {
-                            left: 0,
-                            top: 0,
-                            right: i32::from(self.desktop_size.width),
-                            bottom: i32::from(self.desktop_size.height),
-                            flags: gcc::MonitorFlags::PRIMARY,
-                        }],
+                        monitors,
                     });
 
                 debug!(message = ?monitor_layout, "Send");

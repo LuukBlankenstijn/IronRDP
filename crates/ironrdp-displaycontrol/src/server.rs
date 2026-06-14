@@ -32,7 +32,10 @@ impl DvcProcessor for DisplayControlServer {
     }
 
     fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        let pdu: DisplayControlPdu = DisplayControlCapabilities::new(1, 3840, 2400)
+        // hypr-rdp patch: advertise multi-monitor support. Upstream hardcodes 1
+        // (single-monitor reference server); 16 matches the RDPEGFX ResetGraphics
+        // monitor limit and lets clients send a real multi-monitor layout.
+        let pdu: DisplayControlPdu = DisplayControlCapabilities::new(16, 3840, 2400)
             .map_err(|e| decode_err!(e))?
             .into();
 
