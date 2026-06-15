@@ -35,7 +35,24 @@ pub struct Acceptor {
     saved_for_reactivation: AcceptorState,
     pub(crate) creds: Option<Credentials>,
     received_credentials: Option<Credentials>,
+    client_keyboard_data: Option<ClientKeyboardData>,
+    /// Monitor layout advertised in the Server Monitor Layout PDU. Empty = single
+    /// monitor spanning the whole desktop (the original behavior).
+    monitors: Vec<gcc::Monitor>,
     reactivation: bool,
+}
+
+/// Keyboard parameters advertised by the client in the GCC Client Core Data block.
+///
+/// A server can use these to configure its scancode-to-keysym translation for the
+/// session (Windows keyboard layout identifier, keyboard type/subtype, function key
+/// count). Captured during the connection handshake; see [MS-RDPBCGR] 2.2.1.3.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientKeyboardData {
+    pub keyboard_layout: u32,
+    pub keyboard_type: gcc::KeyboardType,
+    pub keyboard_subtype: u32,
+    pub keyboard_functional_keys_count: u32,
 }
 
 #[derive(Debug)]
@@ -55,6 +72,10 @@ pub struct AcceptorResult {
     /// Servers that need to validate credentials (e.g., via PAM or LDAP)
     /// can use this field for post-handshake validation.
     pub credentials: Option<Credentials>,
+    /// Keyboard parameters advertised by the client in the GCC Client Core Data
+    /// block, captured during the handshake. `None` if no Client Core Data was
+    /// received before the connection was accepted.
+    pub client_keyboard_data: Option<ClientKeyboardData>,
 }
 
 impl Acceptor {
@@ -75,8 +96,16 @@ impl Acceptor {
             saved_for_reactivation: Default::default(),
             creds,
             received_credentials: None,
+            client_keyboard_data: None,
+            monitors: Vec::new(),
             reactivation: false,
         }
+    }
+
+    /// Set the monitor layout advertised in the Server Monitor Layout PDU. Pass an
+    /// empty vec to keep the default single-monitor behavior.
+    pub fn set_monitor_layout(&mut self, monitors: Vec<gcc::Monitor>) {
+        self.monitors = monitors;
     }
 
     pub fn new_deactivation_reactivation(
@@ -117,6 +146,8 @@ impl Acceptor {
             saved_for_reactivation,
             creds: consumed.creds,
             received_credentials: consumed.received_credentials,
+            client_keyboard_data: consumed.client_keyboard_data,
+            monitors: consumed.monitors,
             reactivation: true,
         })
     }
@@ -172,6 +203,7 @@ impl Acceptor {
                 io_channel_id: self.io_channel_id,
                 reactivation: self.reactivation,
                 credentials: self.received_credentials.take(),
+                client_keyboard_data: self.client_keyboard_data,
             }),
             previous_state => {
                 self.state = previous_state;
@@ -364,7 +396,11 @@ impl Sequence for Acceptor {
                     ));
                 };
                 let connection_confirm = nego::ConnectionConfirm::Response {
-                    flags: nego::ResponseFlags::empty(),
+                    // Advertise extended client data support so multi-monitor
+                    // clients (FreeRDP /multimon) send their monitor layout and
+                    // enter spanned multi-monitor display mode instead of warning
+                    // "multi monitor support was not advertised by server".
+                    flags: nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED,
                     protocol,
                 };
 
@@ -425,6 +461,12 @@ impl Sequence for Acceptor {
                 debug!(message = ?settings_initial, "Received");
 
                 let gcc_blocks = settings_initial.conference_create_request.into_gcc_blocks();
+                self.client_keyboard_data = Some(ClientKeyboardData {
+                    keyboard_layout: gcc_blocks.core.keyboard_layout,
+                    keyboard_type: gcc_blocks.core.keyboard_type,
+                    keyboard_subtype: gcc_blocks.core.keyboard_subtype,
+                    keyboard_functional_keys_count: gcc_blocks.core.keyboard_functional_keys_count,
+                });
                 let early_capability = gcc_blocks.core.optional_data.early_capability_flags;
 
                 let joined: Vec<_> = gcc_blocks
@@ -658,15 +700,23 @@ impl Sequence for Acceptor {
             }
 
             AcceptorState::MonitorLayoutSend { channels } => {
+                // Advertise the real multi-monitor layout when one was provided, so
+                // the client can split the desktop across its physical displays.
+                // Fall back to a single monitor spanning the whole desktop.
+                let monitors = if self.monitors.is_empty() {
+                    vec![gcc::Monitor {
+                        left: 0,
+                        top: 0,
+                        right: i32::from(self.desktop_size.width),
+                        bottom: i32::from(self.desktop_size.height),
+                        flags: gcc::MonitorFlags::PRIMARY,
+                    }]
+                } else {
+                    self.monitors.clone()
+                };
                 let monitor_layout =
                     rdp::headers::ShareDataPdu::MonitorLayout(rdp::finalization_messages::MonitorLayoutPdu {
-                        monitors: vec![gcc::Monitor {
-                            left: 0,
-                            top: 0,
-                            right: i32::from(self.desktop_size.width),
-                            bottom: i32::from(self.desktop_size.height),
-                            flags: gcc::MonitorFlags::PRIMARY,
-                        }],
+                        monitors,
                     });
 
                 debug!(message = ?monitor_layout, "Send");

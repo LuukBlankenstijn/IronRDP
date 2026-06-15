@@ -304,6 +304,17 @@ pub trait RdpServerDisplay: Send {
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
         debug!(?layout, "Requesting layout")
     }
+
+    /// The current monitor layout of the (possibly multi-monitor) desktop.
+    ///
+    /// Returned monitors are advertised to the client in the Server Monitor
+    /// Layout PDU during finalization (and on each deactivation-reactivation), so
+    /// a multi-monitor client can split the desktop across its physical displays.
+    /// An empty vec (the default) leaves the connection single-monitor: the
+    /// acceptor falls back to a single monitor spanning the whole desktop.
+    async fn monitor_layout(&mut self) -> Vec<ironrdp_pdu::gcc::Monitor> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

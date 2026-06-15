@@ -718,28 +718,35 @@ fn intersect_flags(client: &CapabilitySet, server: &CapabilitySet) -> Capability
         (CapabilitySet::V8_1 { flags: cf }, CapabilitySet::V8_1 { flags: sf }) => {
             CapabilitySet::V8_1 { flags: *cf & *sf }
         }
-        (CapabilitySet::V10 { flags: cf }, CapabilitySet::V10 { flags: sf }) => CapabilitySet::V10 { flags: *cf & *sf },
-        (CapabilitySet::V10_2 { flags: cf }, CapabilitySet::V10_2 { flags: sf }) => {
-            CapabilitySet::V10_2 { flags: *cf & *sf }
-        }
-        (CapabilitySet::V10_3 { flags: cf }, CapabilitySet::V10_3 { flags: sf }) => {
-            CapabilitySet::V10_3 { flags: *cf & *sf }
-        }
-        (CapabilitySet::V10_4 { flags: cf }, CapabilitySet::V10_4 { flags: sf }) => {
-            CapabilitySet::V10_4 { flags: *cf & *sf }
-        }
-        (CapabilitySet::V10_5 { flags: cf }, CapabilitySet::V10_5 { flags: sf }) => {
-            CapabilitySet::V10_5 { flags: *cf & *sf }
-        }
-        (CapabilitySet::V10_6 { flags: cf }, CapabilitySet::V10_6 { flags: sf }) => {
-            CapabilitySet::V10_6 { flags: *cf & *sf }
-        }
-        (CapabilitySet::V10_6Err { flags: cf }, CapabilitySet::V10_6Err { flags: sf }) => {
-            CapabilitySet::V10_6Err { flags: *cf & *sf }
-        }
-        (CapabilitySet::V10_7 { flags: cf }, CapabilitySet::V10_7 { flags: sf }) => {
-            CapabilitySet::V10_7 { flags: *cf & *sf }
-        }
+        // AVC_DISABLED is a client-advertised flag ([MS-RDPEGFX] 2.2.3.x): the client
+        // sets it to tell the server it will not decode AVC. Preserve it through the
+        // intersection (OR it back in) so a client that disables AVC is honored even
+        // when the server's preferred caps do not set the bit — otherwise the plain
+        // `cf & sf` clears it and the server wrongly sends undecodable AVC.
+        (CapabilitySet::V10 { flags: cf }, CapabilitySet::V10 { flags: sf }) => CapabilitySet::V10 {
+            flags: (*cf & *sf) | (*cf & CapabilitiesV10Flags::AVC_DISABLED),
+        },
+        (CapabilitySet::V10_2 { flags: cf }, CapabilitySet::V10_2 { flags: sf }) => CapabilitySet::V10_2 {
+            flags: (*cf & *sf) | (*cf & CapabilitiesV10Flags::AVC_DISABLED),
+        },
+        (CapabilitySet::V10_3 { flags: cf }, CapabilitySet::V10_3 { flags: sf }) => CapabilitySet::V10_3 {
+            flags: (*cf & *sf) | (*cf & CapabilitiesV103Flags::AVC_DISABLED),
+        },
+        (CapabilitySet::V10_4 { flags: cf }, CapabilitySet::V10_4 { flags: sf }) => CapabilitySet::V10_4 {
+            flags: (*cf & *sf) | (*cf & CapabilitiesV104Flags::AVC_DISABLED),
+        },
+        (CapabilitySet::V10_5 { flags: cf }, CapabilitySet::V10_5 { flags: sf }) => CapabilitySet::V10_5 {
+            flags: (*cf & *sf) | (*cf & CapabilitiesV104Flags::AVC_DISABLED),
+        },
+        (CapabilitySet::V10_6 { flags: cf }, CapabilitySet::V10_6 { flags: sf }) => CapabilitySet::V10_6 {
+            flags: (*cf & *sf) | (*cf & CapabilitiesV104Flags::AVC_DISABLED),
+        },
+        (CapabilitySet::V10_6Err { flags: cf }, CapabilitySet::V10_6Err { flags: sf }) => CapabilitySet::V10_6Err {
+            flags: (*cf & *sf) | (*cf & CapabilitiesV104Flags::AVC_DISABLED),
+        },
+        (CapabilitySet::V10_7 { flags: cf }, CapabilitySet::V10_7 { flags: sf }) => CapabilitySet::V10_7 {
+            flags: (*cf & *sf) | (*cf & CapabilitiesV107Flags::AVC_DISABLED),
+        },
         // V10_1 has no flags; mismatched variants return server as-is.
         _ => server.clone(),
     }
@@ -1276,6 +1283,26 @@ impl GraphicsPipelineServer {
         }
     }
 
+    /// Destination rectangle covering both the luma and chroma stream regions of an
+    /// AVC444 frame (the union of their bounding boxes), in the exclusive-rectangle
+    /// convention used by [`WireToSurface1Pdu`].
+    fn compute_dest_rect_for_streams(
+        stream1_regions: &[Avc420Region],
+        stream2_regions: &[Avc420Region],
+        default_width: u16,
+        default_height: u16,
+    ) -> ExclusiveRectangle {
+        let stream1 = Self::compute_dest_rect(stream1_regions, default_width, default_height);
+        let stream2 = Self::compute_dest_rect(stream2_regions, default_width, default_height);
+
+        ExclusiveRectangle {
+            left: stream1.left.min(stream2.left),
+            top: stream1.top.min(stream2.top),
+            right: stream1.right.max(stream2.right),
+            bottom: stream1.bottom.max(stream2.bottom),
+        }
+    }
+
     /// Queue an H.264 AVC420 frame for transmission
     ///
     /// Returns `Some(frame_id)` if queued, `None` if backpressure is active,
@@ -1338,6 +1365,79 @@ impl GraphicsPipelineServer {
         chroma_regions: Option<&[Avc420Region]>,
         timestamp_ms: u32,
     ) -> Option<u32> {
+        let (encoding, stream2_data, stream2_regions) = match (chroma_data, chroma_regions) {
+            (Some(chroma), Some(chroma_regions)) => (Encoding::LUMA_AND_CHROMA, Some(chroma), Some(chroma_regions)),
+            _ => (Encoding::LUMA, None, None),
+        };
+        self.send_avc444_frame_with_encoding(
+            Codec1Type::Avc444,
+            surface_id,
+            encoding,
+            luma_data,
+            luma_regions,
+            stream2_data,
+            stream2_regions,
+            timestamp_ms,
+        )
+    }
+
+    /// Queue an H.264 AVC444v2 frame for transmission
+    ///
+    /// AVC444v2 uses the same bitmap-stream layout as AVC444 but advertises
+    /// `RDPGFX_CODECID_AVC444V2` in the surface update PDU.
+    ///
+    /// Returns `Some(frame_id)` if queued, `None` if not supported or backpressured.
+    pub fn send_avc444v2_frame(
+        &mut self,
+        surface_id: u16,
+        luma_data: &[u8],
+        luma_regions: &[Avc420Region],
+        chroma_data: Option<&[u8]>,
+        chroma_regions: Option<&[Avc420Region]>,
+        timestamp_ms: u32,
+    ) -> Option<u32> {
+        let (encoding, stream2_data, stream2_regions) = match (chroma_data, chroma_regions) {
+            (Some(chroma), Some(chroma_regions)) => (Encoding::LUMA_AND_CHROMA, Some(chroma), Some(chroma_regions)),
+            _ => (Encoding::LUMA, None, None),
+        };
+        self.send_avc444_frame_with_encoding(
+            Codec1Type::Avc444v2,
+            surface_id,
+            encoding,
+            luma_data,
+            luma_regions,
+            stream2_data,
+            stream2_regions,
+            timestamp_ms,
+        )
+    }
+
+    /// Queue an AVC444/AVC444v2 frame with an explicit LC [`Encoding`] and two raw
+    /// streams, instead of inferring the encoding from chroma presence.
+    ///
+    /// `stream1`/`stream2` correspond to the luma/chroma (or, per `encoding`,
+    /// chroma-only) bitstreams. The H.264 payloads may be empty as long as their
+    /// region metadata is present (metadata-only frames); `stream1_regions` must be
+    /// non-empty, and `Encoding::LUMA_AND_CHROMA` requires non-empty stream2 data
+    /// and regions.
+    ///
+    /// Returns `Some(frame_id)` if queued, `None` if not ready, AVC444 unsupported,
+    /// backpressured, the surface is unknown, or the inputs fail the above checks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit AVC444 entry point mirrors the wire layout"
+    )]
+    pub fn send_avc444_frame_with_encoding(
+        &mut self,
+        codec_id: Codec1Type,
+        surface_id: u16,
+        encoding: Encoding,
+        stream1_data: &[u8],
+        stream1_regions: &[Avc420Region],
+        stream2_data: Option<&[u8]>,
+        stream2_regions: Option<&[Avc420Region]>,
+        timestamp_ms: u32,
+    ) -> Option<u32> {
         if !self.is_ready() {
             return None;
         }
@@ -1351,32 +1451,40 @@ impl GraphicsPipelineServer {
 
         let surface = self.surfaces.get(surface_id)?;
 
+        if stream1_regions.is_empty() {
+            return None;
+        }
+        if encoding == Encoding::LUMA_AND_CHROMA {
+            match (stream2_data, stream2_regions) {
+                (Some(_data), Some(regions)) if !regions.is_empty() => {}
+                _ => return None,
+            }
+        }
+
         let timestamp = Self::make_timestamp(timestamp_ms);
         let frame_id = self.frames.begin_frame(timestamp);
 
-        let luma_rectangles: Vec<_> = luma_regions.iter().map(Avc420Region::to_rectangle).collect();
-        let luma_quant_vals: Vec<_> = luma_regions.iter().map(Avc420Region::to_quant_quality).collect();
+        let stream1_rectangles: Vec<_> = stream1_regions.iter().map(Avc420Region::to_rectangle).collect();
+        let stream1_quant_vals: Vec<_> = stream1_regions.iter().map(Avc420Region::to_quant_quality).collect();
 
         let stream1 = Avc420BitmapStream {
-            rectangles: luma_rectangles,
-            quant_qual_vals: luma_quant_vals,
-            data: luma_data,
+            rectangles: stream1_rectangles,
+            quant_qual_vals: stream1_quant_vals,
+            data: stream1_data,
         };
 
-        let (encoding, stream2) = if let (Some(chroma), Some(chroma_regs)) = (chroma_data, chroma_regions) {
-            let chroma_rectangles: Vec<_> = chroma_regs.iter().map(Avc420Region::to_rectangle).collect();
-            let chroma_quant_vals: Vec<_> = chroma_regs.iter().map(Avc420Region::to_quant_quality).collect();
-
-            (
-                Encoding::LUMA_AND_CHROMA,
-                Some(Avc420BitmapStream {
-                    rectangles: chroma_rectangles,
-                    quant_qual_vals: chroma_quant_vals,
-                    data: chroma,
-                }),
-            )
+        let stream2 = if encoding == Encoding::LUMA_AND_CHROMA {
+            let stream2_data = stream2_data?;
+            let stream2_regions = stream2_regions?;
+            let stream2_rectangles: Vec<_> = stream2_regions.iter().map(Avc420Region::to_rectangle).collect();
+            let stream2_quant_vals: Vec<_> = stream2_regions.iter().map(Avc420Region::to_quant_quality).collect();
+            Some(Avc420BitmapStream {
+                rectangles: stream2_rectangles,
+                quant_qual_vals: stream2_quant_vals,
+                data: stream2_data,
+            })
         } else {
-            (Encoding::LUMA, None)
+            None
         };
 
         let avc444_stream = Avc444BitmapStream {
@@ -1386,14 +1494,18 @@ impl GraphicsPipelineServer {
         };
 
         let encoded_stream = encode_avc444_bitmap_stream(&avc444_stream);
-        let target_rect = Self::compute_dest_rect(luma_regions, surface.width, surface.height);
+        let target_rect = if let Some(regions) = stream2_regions {
+            Self::compute_dest_rect_for_streams(stream1_regions, regions, surface.width, surface.height)
+        } else {
+            Self::compute_dest_rect(stream1_regions, surface.width, surface.height)
+        };
 
         self.output_queue
             .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
 
         self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
             surface_id,
-            codec_id: Codec1Type::Avc444,
+            codec_id,
             pixel_format: surface.pixel_format,
             destination_rectangle: target_rect,
             bitmap_data: encoded_stream,
@@ -1670,6 +1782,15 @@ impl GraphicsPipelineServer {
             })
         });
 
+        // Ignore a duplicate advertise that re-confirms the already-negotiated caps:
+        // re-running would push a second CapabilitiesConfirm onto the wire and re-fire
+        // on_ready. Compared before the state below is updated, so it reads the prior
+        // negotiated value; a genuine renegotiation (different caps) still proceeds.
+        if self.state == ServerState::Ready && self.negotiated_caps.as_ref() == Some(&negotiated) {
+            trace!(?negotiated, "Ignoring duplicate graphics capabilities advertise");
+            return;
+        }
+
         self.codec_caps = CodecCapabilities::from_capability_set(&negotiated);
         self.state = ServerState::Ready;
         let negotiated = self.negotiated_caps.insert(negotiated);
@@ -1780,4 +1901,33 @@ fn encode_avc444_bitmap_stream(stream: &Avc444BitmapStream<'_>) -> Vec<u8> {
         .expect("encode_avc444_bitmap_stream: encoding failed");
 
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_negotiation_preserves_client_avc_disabled_flag() {
+        // The server prefers AVC (no AVC_DISABLED); the client disables it. The
+        // client's AVC_DISABLED bit must survive the flag intersection while other
+        // client-only bits (SMALL_CACHE) are still cleared.
+        let negotiated = negotiate_capabilities(
+            &[CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
+            }],
+            &[CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::empty(),
+            }],
+        )
+        .expect("V10 capability negotiates");
+
+        match negotiated {
+            CapabilitySet::V10 { flags } => {
+                assert!(flags.contains(CapabilitiesV10Flags::AVC_DISABLED));
+                assert!(!flags.contains(CapabilitiesV10Flags::SMALL_CACHE));
+            }
+            cap => panic!("unexpected negotiated capability: {cap:?}"),
+        }
+    }
 }
